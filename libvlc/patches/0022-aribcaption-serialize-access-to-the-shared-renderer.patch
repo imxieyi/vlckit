@@ -1,0 +1,81 @@
+From: Codex <codex@localhost>
+Date: Thu, 8 Oct 2026 21:35:00 +0900
+Subject: [PATCH] aribcaption: serialize access to the shared renderer
+
+The decoder and all subpicture updaters share one libaribcaption renderer.
+Subtitle prerendering, video output, caption appends and flushes can access
+its caption caches and FreeType faces from different threads. FreeType's
+per-face decoder state is not safe for concurrent glyph loads.
+
+Add a dedicated renderer mutex around the entire size/try-render/render
+transaction, caption appends and flushes. Keep the logging mutex separate
+because renderer operations can invoke the logging callback. Renderer
+initialization occurs before publication and destruction after the final
+reference is released, so those paths do not need this lock.
+
+---
+--- a/modules/codec/arib/libaribcaption.c
++++ b/modules/codec/arib/libaribcaption.c
+@@ -54,6 +54,8 @@
+     aribcc_decoder_t  *p_decoder;
+     aribcc_renderer_t *p_renderer;
+ 
++    /* Serialize the renderer shared by decoder, prerender and video output. */
++    vlc_mutex_t        renderer_lock;
+     vlc_mutex_t        dec_lock;    // protect p_dec pointer
+     decoder_t*         p_dec;       // pointer to decoder_t for logcat callback, NULL if decoder closed
+ } decoder_sys_t;
+@@ -121,6 +123,8 @@
+     unsigned i_render_area_width  = p_dst_format->i_visible_width;
+     unsigned i_render_area_height = p_src_format->i_visible_height * p_dst_format->i_visible_width /
+                                     p_src_format->i_visible_width;
++    vlc_mutex_lock(&p_sys->renderer_lock);
++
+     if (b_src_changed || b_dst_changed) {
+         /* don't let library freely scale using either the min of width or height ratio */
+         aribcc_renderer_set_frame_size(p_sys->p_renderer, i_render_area_width,
+@@ -135,6 +139,7 @@
+     if (status == ARIBCC_RENDER_STATUS_GOT_IMAGE_UNCHANGED) {
+         /* Skip rendering since images were not changed */
+         if (!b_src_changed && !b_dst_changed) {
++            vlc_mutex_unlock(&p_sys->renderer_lock);
+             return;
+         }
+     }
+@@ -142,6 +147,8 @@
+     status = aribcc_renderer_render(p_sys->p_renderer,
+                                     MS_FROM_VLC_TICK(i_stream_date),
+                                     &p_spusys->render_result);
++    vlc_mutex_unlock(&p_sys->renderer_lock);
++
+     if (status == ARIBCC_RENDER_STATUS_ERROR) {
+         return;
+     }
+@@ -232,7 +239,9 @@
+         return VLCDEC_SUCCESS;
+     }
+ 
++    vlc_mutex_lock(&p_sys->renderer_lock);
+     aribcc_renderer_append_caption(p_sys->p_renderer, &caption);
++    vlc_mutex_unlock(&p_sys->renderer_lock);
+     aribcc_caption_cleanup(&caption);
+ 
+ 
+@@ -290,7 +299,9 @@
+ {
+     decoder_sys_t *p_sys = p_dec->p_sys;
+     aribcc_decoder_flush(p_sys->p_decoder);
++    vlc_mutex_lock(&p_sys->renderer_lock);
+     aribcc_renderer_flush(p_sys->p_renderer);
++    vlc_mutex_unlock(&p_sys->renderer_lock);
+ }
+ 
+ /*****************************************************************************
+@@ -342,6 +353,7 @@
+ 
+     p_sys->b_cfg_fadeout = var_InheritBool(p_this, ARIBCAPTION_CFG_PREFIX "fadeout");
+ 
++    vlc_mutex_init(&p_sys->renderer_lock);
+     vlc_mutex_init(&p_sys->dec_lock);
+     p_sys->p_dec = p_dec;
+ 
