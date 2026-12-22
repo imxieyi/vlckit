@@ -1,0 +1,75 @@
+From 1374240988388d1bed40e6ea2a81556f8e2678c2 Mon Sep 17 00:00:00 2001
+From: Yi Xie <imxieyi@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:48:51 +0900
+Subject: [PATCH] demux: ts: don't compare timestamps with the first PCR after
+ a seek
+
+The check for streams whose packets are later than the PCR compared the
+first audio or video packet with the first PCR when it was sent before the
+PCR of the packet was known. If a seek followed right after the first PCR
+was read, the first PCR was from another place. When that place was later in
+the file, VLC took the stream for a broken one and delayed all packets by
+the distance between both places, so that the playback stalled.
+
+This happens when an application seeks more than once right after the start.
+Only use the first PCR for this check until the first seek.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ modules/demux/mpeg/ts.c                 | 7 ++++++-
+ modules/demux/mpeg/ts_streams.c         | 1 +
+ modules/demux/mpeg/ts_streams_private.h | 1 +
+ 3 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/modules/demux/mpeg/ts.c b/modules/demux/mpeg/ts.c
+index 3dbc304c5f..3323b1f286 100644
+--- a/modules/demux/mpeg/ts.c
++++ b/modules/demux/mpeg/ts.c
+@@ -1716,7 +1716,11 @@ static void ParsePESDataChain( demux_t *p_demux, ts_pid_t *pid, block_t *p_pes,
+                 }
+ 
+                 /* Compute PCR/DTS offset if any */
+-                vlc_tick_t i_pcrref = (i_append_pcr != TS_90KHZ_INVALID) ? FROM_SCALE(i_append_pcr) : p_pmt->pcr.i_first;
++                vlc_tick_t i_pcrref = VLC_TICK_INVALID;
++                if( i_append_pcr != TS_90KHZ_INVALID )
++                    i_pcrref = FROM_SCALE(i_append_pcr);
++                else if( !p_pmt->pcr.b_seeked ) /* else the first PCR can be from any other place */
++                    i_pcrref = p_pmt->pcr.i_first;
+                 if( p_pmt->pcr.i_pcroffset == -1 && p_block->i_dts != VLC_TICK_INVALID &&
+                     i_pcrref != VLC_TICK_INVALID &&
+                     (p_es->fmt.i_cat == VIDEO_ES || p_es->fmt.i_cat == AUDIO_ES) )
+@@ -1970,6 +1974,7 @@ static void ReadyQueuesPostSeek( demux_t *p_demux )
+             FlushESBuffer( pid->u.p_stream );
+         }
+         p_pmt->pcr.i_current = VLC_TICK_INVALID;
++        p_pmt->pcr.b_seeked = true;
+     }
+ }
+ 
+diff --git a/modules/demux/mpeg/ts_streams.c b/modules/demux/mpeg/ts_streams.c
+index d32ff77f42..e6be7ae80a 100644
+--- a/modules/demux/mpeg/ts_streams.c
++++ b/modules/demux/mpeg/ts_streams.c
+@@ -118,6 +118,7 @@ ts_pmt_t *ts_pmt_New( demux_t *p_demux )
+     pmt->pcr.i_pcroffset = -1;
+ 
+     pmt->pcr.b_fix_done = false;
++    pmt->pcr.b_seeked = false;
+ 
+     pmt->eit.i_event_length = 0;
+     pmt->eit.i_event_start = 0;
+diff --git a/modules/demux/mpeg/ts_streams_private.h b/modules/demux/mpeg/ts_streams_private.h
+index 03b3db17c0..99da77cb32 100644
+--- a/modules/demux/mpeg/ts_streams_private.h
++++ b/modules/demux/mpeg/ts_streams_private.h
+@@ -66,6 +66,7 @@ struct ts_pmt_t
+         vlc_tick_t i_pcroffset;
+         bool    b_disable; /* ignore PCR field, use dts */
+         bool    b_fix_done;
++        bool    b_seeked;  /* i_first is from before a seek */
+     } pcr;
+ 
+     struct
+-- 
+2.54.0 (Apple Git-157)
+

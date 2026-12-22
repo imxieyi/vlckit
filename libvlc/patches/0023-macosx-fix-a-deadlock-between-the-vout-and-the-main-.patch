@@ -1,0 +1,74 @@
+From 3d87d6ca543cba55e78b46e849d8debddaaf08ad Mon Sep 17 00:00:00 2001
+From: Yi Xie <imxieyi@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:46:25 +0900
+Subject: [PATCH] macosx: fix a deadlock between the vout and the main thread
+
+When the view gets its drawable, AppKit calls -reshape from
+-[NSOpenGLContext setView:] with the context locked, and -reshape locks the
+view. PictureDisplay() and -drawRect: locked the view first and the context
+second. When the first pictures were displayed at the same moment, both
+threads waited for each other forever and the application froze.
+
+Always lock the context before the view.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ modules/video_output/macosx.m | 24 +++++++++++++++---------
+ 1 file changed, 15 insertions(+), 9 deletions(-)
+
+diff --git a/modules/video_output/macosx.m b/modules/video_output/macosx.m
+index fa646bf205..fb23ebffaa 100644
+--- a/modules/video_output/macosx.m
++++ b/modules/video_output/macosx.m
+@@ -349,17 +349,21 @@ static void PictureDisplay (vout_display_t *vd, picture_t *pic)
+     vout_display_sys_t *sys = vd->sys;
+     (void)pic;
+ 
++    /* Lock the context before the view. AppKit calls -reshape, which locks the
++     * view, while it holds the context lock (-[NSOpenGLContext setView:]). */
++    const bool is_current = vlc_gl_MakeCurrent(sys->gl) == VLC_SUCCESS;
++
+     @synchronized(sys->glView)
+     {
+         [sys->glView setVoutFlushing:YES];
+-        if (vlc_gl_MakeCurrent(sys->gl) == VLC_SUCCESS)
+-        {
++        if (is_current)
+             [sys->glView render];
+-            vlc_gl_ReleaseCurrent(sys->gl);
+-        }
+         [sys->glView setVoutFlushing:NO];
+         sys->has_first_frame = true;
+     }
++
++    if (is_current)
++        vlc_gl_ReleaseCurrent(sys->gl);
+ }
+ 
+ static void UpdatePlace (vout_display_t *vd, const vout_display_cfg_t *cfg)
+@@ -601,15 +605,17 @@ - (void)drawRect:(NSRect) rect
+ {
+     VLCAssertMainThread();
+ 
+-    @synchronized(self) {
+-        BOOL success = [self lockgl];
+-        if (!success)
+-            return;
++    /* Lock the context before the view, like PictureDisplay() */
++    BOOL success = [self lockgl];
++    if (!success)
++        return;
+ 
++    @synchronized(self) {
+         [self render];
+         [[self openGLContext] flushBuffer];
+-        [self unlockgl];
+     }
++
++    [self unlockgl];
+ }
+ 
+ - (void)renewGState
+-- 
+2.54.0 (Apple Git-157)
+

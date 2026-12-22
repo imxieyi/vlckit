@@ -1,0 +1,76 @@
+From a9a0d70d673457e3396ef7faceb12e6f98bd7f10 Mon Sep 17 00:00:00 2001
+From: Yi Xie <imxieyi@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:32:33 +0900
+Subject: [PATCH] macosx: do not leak the view
+
+Two references kept the view, so it was never deallocated. Each closed video
+leaked its OpenGL context and surfaces, over 100 MB for a 1080p video.
+
+- The block that observes changes of the screens retained the view, and
+  -[NSNotificationCenter removeObserver:] in -dealloc doesn't remove
+  observers that were added with a block. Observe the notification with a
+  selector instead, which doesn't retain the view.
+- struct gl_sys retained the view, but free() doesn't release the fields of
+  a C struct. It was also allocated with malloc(), so that the assignment
+  could release an uninitialized pointer. Don't retain the view there.
+  vout_display_sys_t keeps it for long enough.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ modules/video_output/macosx.m | 26 +++++++++++++++++---------
+ 1 file changed, 17 insertions(+), 9 deletions(-)
+
+diff --git a/modules/video_output/macosx.m b/modules/video_output/macosx.m
+index fb23ebffaa..3ebc5e38c5 100644
+--- a/modules/video_output/macosx.m
++++ b/modules/video_output/macosx.m
+@@ -118,7 +118,9 @@ - (void)render;
+ struct gl_sys
+ {
+     CGLContextObj locked_ctx;
+-    VLCOpenGLVideoView *glView;
++    /* Not retained, since free() would not release it.
++     * vout_display_sys_t retains the view for longer than this exists. */
++    __unsafe_unretained VLCOpenGLVideoView *glView;
+ };
+ 
+ static void *OurGetProcAddress(vlc_gl_t *gl, const char *name)
+@@ -468,14 +470,12 @@ - (id)init
+     GLint params[] = { 1 };
+     CGLSetParameter ([[self openGLContext] CGLContextObj], kCGLCPSwapInterval, params);
+ 
+-    [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification
+-                                                      object:NSApplication.sharedApplication
+-                                                       queue:nil
+-                                                  usingBlock:^(NSNotification *notification) {
+-                                                      [self performSelectorOnMainThread:@selector(reshape)
+-                                                                             withObject:nil
+-                                                                          waitUntilDone:NO];
+-                                                  }];
++    /* Don't use a block here. The notification center would retain it, and the
++     * view with it, until its token is removed. */
++    [NSNotificationCenter.defaultCenter addObserver:self
++                                           selector:@selector(screenParametersDidChange:)
++                                               name:NSApplicationDidChangeScreenParametersNotification
++                                             object:NSApplication.sharedApplication];
+ 
+     [self setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
+     return self;
+@@ -486,6 +486,14 @@ - (void)dealloc
+     [NSNotificationCenter.defaultCenter removeObserver:self];
+ }
+ 
++- (void)screenParametersDidChange:(NSNotification *)notification
++{
++    VLC_UNUSED(notification);
++    [self performSelectorOnMainThread:@selector(reshape)
++                           withObject:nil
++                        waitUntilDone:NO];
++}
++
+ /**
+  * Gets called by the Close and Open methods.
+  * (Non main thread).
+-- 
+2.54.0 (Apple Git-157)
+

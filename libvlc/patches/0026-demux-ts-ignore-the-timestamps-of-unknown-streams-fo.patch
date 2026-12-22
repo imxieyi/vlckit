@@ -1,0 +1,87 @@
+From c8e1007cd8338019c432064bd9e37833ba44f46c Mon Sep 17 00:00:00 2001
+From: Yi Xie <imxieyi@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:46:26 +0900
+Subject: [PATCH] demux: ts: ignore the timestamps of unknown streams for the
+ clock
+
+When FFmpeg copies the private data streams of an ISDB broadcast to a new
+transport stream, all their packets get the timestamp of the start of the
+file. After a seek that lands right before such a packet, that packet was
+queued before the first PCR, and the "PCR prequeue fixup" set the clock to
+the start of the file. The next PCR then jumped ahead by the skipped part,
+and the playback stalled for as long.
+
+VLC doesn't output these streams, so their packets need no valid clock.
+Leave them out of the fixup, and of the detection of streams without PCR.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ modules/demux/mpeg/ts.c | 17 +++++++++++++----
+ 1 file changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/modules/demux/mpeg/ts.c b/modules/demux/mpeg/ts.c
+index 4c97330ee3..3dbc304c5f 100644
+--- a/modules/demux/mpeg/ts.c
++++ b/modules/demux/mpeg/ts.c
+@@ -194,7 +194,7 @@ static block_t* ReadTSPacket( demux_t *p_demux );
+ static int SeekToTime( demux_t *p_demux, const ts_pmt_t *, vlc_tick_t time );
+ static void ReadyQueuesPostSeek( demux_t *p_demux );
+ static void PCRHandle( demux_t *p_demux, ts_pid_t *, ts_90khz_t );
+-static void PCRFixHandle( demux_t *, ts_pmt_t *, block_t * );
++static void PCRFixHandle( demux_t *, ts_pmt_t *, const ts_es_t *, block_t * );
+ 
+ #define PROBE_CHUNK_COUNT 500
+ #define PROBE_MAX         (PROBE_CHUNK_COUNT * 10)
+@@ -1689,7 +1689,7 @@ static void ParsePESDataChain( demux_t *p_demux, ts_pid_t *pid, block_t *p_pes,
+             }
+ 
+             if( !p_pmt->pcr.b_fix_done ) /* Not seen yet */
+-                PCRFixHandle( p_demux, p_pmt, p_block );
++                PCRFixHandle( p_demux, p_pmt, p_es, p_block );
+ 
+             if( p_es->id && (p_pmt->pcr.i_current != VLC_TICK_INVALID || p_pmt->pcr.b_disable) )
+             {
+@@ -1758,7 +1758,7 @@ static void ParsePESDataChain( demux_t *p_demux, ts_pid_t *pid, block_t *p_pes,
+             else
+             {
+                 if( !p_pmt->pcr.b_fix_done ) /* Not seen yet */
+-                    PCRFixHandle( p_demux, p_pmt, p_block );
++                    PCRFixHandle( p_demux, p_pmt, p_es, p_block );
+ 
+                 if( pid->u.p_stream->p_proc )
+                 {
+@@ -2271,6 +2271,10 @@ static void ProgramSetPCR( demux_t *p_demux, ts_pmt_t *p_pmt, vlc_tick_t i_pcr )
+             for( int j=0; j<p_opmt->e_streams.i_size; j++ )
+             {
+                 ts_pid_t *p_pid = p_opmt->e_streams.p_elems[j];
++                /* Streams that aren't output don't have to be after the PCR,
++                 * and their timestamps can be unrelated to the clock */
++                if( p_pid->u.p_stream->p_es->fmt.i_cat == UNKNOWN_ES )
++                    continue;
+                 block_t *p_block = p_pid->u.p_stream->prepcr.p_head;
+                 while( p_block && p_block->i_dts == VLC_TICK_INVALID )
+                     p_block = p_block->p_next;
+@@ -2492,7 +2496,7 @@ int FindPCRCandidate( ts_pmt_t *p_pmt )
+ }
+ 
+ /* Tries to reselect a new PCR when none has been received */
+-static void PCRFixHandle( demux_t *p_demux, ts_pmt_t *p_pmt, block_t *p_block )
++static void PCRFixHandle( demux_t *p_demux, ts_pmt_t *p_pmt, const ts_es_t *p_es, block_t *p_block )
+ {
+     demux_sys_t *p_sys = p_demux->p_sys;
+ 
+@@ -2504,6 +2508,11 @@ static void PCRFixHandle( demux_t *p_demux, ts_pmt_t *p_pmt, block_t *p_block )
+     {
+         return;
+     }
++    /* The timestamps of streams that aren't output can be unrelated to the clock */
++    else if( p_es->fmt.i_cat == UNKNOWN_ES )
++    {
++        return;
++    }
+     /* Record the first data packet timestamp in case there won't be any PCR */
+     else if( p_pmt->pcr.i_first_dts == VLC_TICK_INVALID )
+     {
+-- 
+2.54.0 (Apple Git-157)
+

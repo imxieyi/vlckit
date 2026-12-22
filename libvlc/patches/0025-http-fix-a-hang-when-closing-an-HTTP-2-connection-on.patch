@@ -1,0 +1,52 @@
+From bb3909bf6cfc00b5574c3fb4cfefb795ac94e33b Mon Sep 17 00:00:00 2001
+From: Yi Xie <imxieyi@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:46:25 +0900
+Subject: [PATCH] http: fix a hang when closing an HTTP/2 connection on Darwin
+
+vlc_https_recv() and vlc_https_send() disable cancellation while they use
+the TLS session. When vlc_h2_conn_destroy() cancels the receive thread at
+that moment, the request is pending when the thread enters poll(). POSIX
+requires poll() to act upon it, but on Darwin the kernel doesn't know about a
+request that was made while cancellation was disabled. poll() then blocks
+until the server closes the connection, 90 seconds with some servers, and so
+does everything that waits for the end of the playback.
+
+Test for cancellation before poll().
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ modules/access/http/h2conn.c   | 3 +++
+ modules/access/http/h2output.c | 3 +++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/modules/access/http/h2conn.c b/modules/access/http/h2conn.c
+index 561f7ae2a3..a57e790c95 100644
+--- a/modules/access/http/h2conn.c
++++ b/modules/access/http/h2conn.c
+@@ -733,6 +733,9 @@ static ssize_t vlc_https_recv(vlc_tls_t *tls, void *buf, size_t len)
+ 
+         ufd.events = POLLIN;
+         ufd.fd = vlc_tls_GetPollFD(tls, &ufd.events);
++        /* On Darwin, poll() doesn't notice a cancellation that was requested
++         * while cancellation was disabled above. */
++        vlc_testcancel();
+         poll(&ufd, 1, -1);
+     }
+ 
+diff --git a/modules/access/http/h2output.c b/modules/access/http/h2output.c
+index 0b648f3bb8..af6b7dd1e9 100644
+--- a/modules/access/http/h2output.c
++++ b/modules/access/http/h2output.c
+@@ -225,6 +225,9 @@ static ssize_t vlc_https_send(vlc_tls_t *tls, const void *buf, size_t len)
+ 
+         ufd.events = POLLOUT;
+         ufd.fd = vlc_tls_GetPollFD(tls, &ufd.events);
++        /* On Darwin, poll() doesn't notice a cancellation that was requested
++         * while cancellation was disabled above. */
++        vlc_testcancel();
+         poll(&ufd, 1, -1);
+     }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
